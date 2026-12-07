@@ -164,7 +164,7 @@ export function ProductForm() {
                 </div>
               )}
               <p className="text-xs text-neutral-500 dark:text-neutral-400">
-                Opsional • JPG, PNG, atau WebP (maks. 3,5 MB).
+                Opsional • JPG, PNG, atau WebP (maks. 1,5 MB).
               </p>
             </div>
           ) : (

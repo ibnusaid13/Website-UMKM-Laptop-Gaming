@@ -1,7 +1,11 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { getSupabaseServerClient, SupabaseConfigError } from "@/lib/supabase";
+import {
+  getSql,
+  ensureProductsTable,
+  DatabaseConfigError,
+} from "@/lib/db";
 
 export interface ActionState {
   status: "idle" | "success" | "error";
@@ -16,51 +20,21 @@ export interface ActionState {
 }
 
 const MAX_POSTGRES_INT = 2_000_000_000;
-const MAX_IMAGE_BYTES = 3.5 * 1024 * 1024; // 3.5 MB (aman untuk batas payload Vercel Hobby)
+const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024; // 1.5 MB agar cepat disimpan di Postgres
 const ALLOWED_MIME_TYPES = new Set([
   "image/jpeg",
   "image/png",
   "image/webp",
   "image/avif",
 ]);
-const STORAGE_BUCKET = "product-images";
 
 /**
- * Mengunggah file gambar ke Supabase Storage (membuat bucket publik otomatis jika belum ada).
+ * Mengonversi file gambar yang diunggah menjadi Data URL (base64)
+ * agar tersimpan langsung di database Neon Postgres tanpa layanan storage terpisah.
  */
-async function uploadProductImage(file: File): Promise<string> {
-  const supabase = getSupabaseServerClient();
-
-  const { data: bucket } = await supabase.storage.getBucket(STORAGE_BUCKET);
-  if (!bucket) {
-    await supabase.storage.createBucket(STORAGE_BUCKET, {
-      public: true,
-      fileSizeLimit: 4 * 1024 * 1024,
-    });
-  }
-
-  const extFromName = file.name.split(".").pop()?.toLowerCase() || "jpg";
-  const safeExt = /^[a-z0-9]{2,5}$/.test(extFromName) ? extFromName : "jpg";
-  const filePath = `laptops/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${safeExt}`;
-
+async function fileToDataUrl(file: File): Promise<string> {
   const buffer = Buffer.from(await file.arrayBuffer());
-
-  const { error: uploadError } = await supabase.storage
-    .from(STORAGE_BUCKET)
-    .upload(filePath, buffer, {
-      contentType: file.type,
-      upsert: false,
-    });
-
-  if (uploadError) {
-    throw new Error("UPLOAD_FAILED");
-  }
-
-  const { data: publicUrlData } = supabase.storage
-    .from(STORAGE_BUCKET)
-    .getPublicUrl(filePath);
-
-  return publicUrlData.publicUrl;
+  return `data:${file.type};base64,${buffer.toString("base64")}`;
 }
 
 /**
@@ -207,7 +181,7 @@ function validateProductFields(formData: FormData): {
 
     if (imageFile.size > MAX_IMAGE_BYTES) {
       return {
-        errorMessage: "Ukuran file foto maksimal 3,5 MB.",
+        errorMessage: "Ukuran file foto maksimal 1,5 MB.",
         name,
         price,
         priceStr,
@@ -230,7 +204,7 @@ function validateProductFields(formData: FormData): {
 }
 
 /**
- * Server Action untuk menambah produk baru ke Supabase.
+ * Server Action untuk menambah produk baru ke Neon PostgreSQL.
  */
 export async function addProductAction(
   prevState: ActionState,
@@ -254,61 +228,23 @@ export async function addProductAction(
   }
 
   try {
-    const supabase = getSupabaseServerClient();
+    await ensureProductsTable();
+    const sql = getSql();
 
     let finalImageUrl: string | null =
       validated.imageUrlInput.length > 0 ? validated.imageUrlInput : null;
 
     if (validated.imageFile) {
-      finalImageUrl = await uploadProductImage(validated.imageFile);
+      finalImageUrl = await fileToDataUrl(validated.imageFile);
     }
 
-    const payload: Record<string, unknown> = {
-      name: validated.name,
-      price: validated.price,
-      description:
-        validated.description.length > 0 ? validated.description : null,
-    };
+    const finalDesc =
+      validated.description.length > 0 ? validated.description : null;
 
-    if (finalImageUrl) {
-      payload.image_url = finalImageUrl;
-    }
-
-    let { error } = await supabase.from("products").insert(payload);
-
-    if (
-      error &&
-      (error.code === "42703" || error.code === "PGRST204") &&
-      finalImageUrl
-    ) {
-      return {
-        status: "error",
-        message:
-          "Kolom image_url belum ada di tabel products. Jalankan perintah ALTER TABLE di SQL Editor Supabase terlebih dahulu.",
-        submissionId: prevState.submissionId,
-        values: currentValues,
-      };
-    }
-
-    if (error && (error.code === "42703" || error.code === "PGRST204")) {
-      delete payload.image_url;
-      const retry = await supabase.from("products").insert(payload);
-      error = retry.error;
-    }
-
-    if (error) {
-      const msg =
-        error.code === "42501"
-          ? "Role service_role belum memiliki izin tabel products. Jalankan perintah GRANT pada supabase/schema.sql di SQL Editor."
-          : "Gagal menyimpan produk ke database. Pastikan skema tabel products sudah dijalankan.";
-
-      return {
-        status: "error",
-        message: msg,
-        submissionId: prevState.submissionId,
-        values: currentValues,
-      };
-    }
+    await sql`
+      INSERT INTO public.products (name, price, description, image_url)
+      VALUES (${validated.name}, ${validated.price}, ${finalDesc}, ${finalImageUrl})
+    `;
 
     revalidatePath("/");
 
@@ -318,7 +254,7 @@ export async function addProductAction(
       submissionId: prevState.submissionId + 1,
     };
   } catch (err) {
-    if (err instanceof SupabaseConfigError) {
+    if (err instanceof DatabaseConfigError) {
       return {
         status: "error",
         message: err.message,
@@ -327,18 +263,9 @@ export async function addProductAction(
       };
     }
 
-    if (err instanceof Error && err.message === "UPLOAD_FAILED") {
-      return {
-        status: "error",
-        message: "Gagal mengunggah file foto ke Supabase Storage.",
-        submissionId: prevState.submissionId,
-        values: currentValues,
-      };
-    }
-
     return {
       status: "error",
-      message: "Terjadi kendala koneksi ke server database.",
+      message: "Gagal menyimpan produk ke database Neon Postgres.",
       submissionId: prevState.submissionId,
       values: currentValues,
     };
@@ -346,7 +273,7 @@ export async function addProductAction(
 }
 
 /**
- * Server Action untuk memperbarui (edit) data produk yang sudah ada.
+ * Server Action untuk memperbarui (edit) data produk di Neon PostgreSQL.
  */
 export async function updateProductAction(
   prevState: ActionState,
@@ -386,58 +313,31 @@ export async function updateProductAction(
   }
 
   try {
-    const supabase = getSupabaseServerClient();
+    await ensureProductsTable();
+    const sql = getSql();
 
     let nextImageUrl: string | null =
       existingImageUrl.length > 0 ? existingImageUrl : null;
 
     if (validated.imageFile) {
-      nextImageUrl = await uploadProductImage(validated.imageFile);
+      nextImageUrl = await fileToDataUrl(validated.imageFile);
     } else if (photoMode === "url") {
       nextImageUrl =
         validated.imageUrlInput.length > 0 ? validated.imageUrlInput : null;
     }
 
-    const payload: Record<string, unknown> = {
-      name: validated.name,
-      price: validated.price,
-      description:
-        validated.description.length > 0 ? validated.description : null,
-      image_url: nextImageUrl,
-    };
+    const finalDesc =
+      validated.description.length > 0 ? validated.description : null;
 
-    let { error } = await supabase
-      .from("products")
-      .update(payload)
-      .eq("id", id);
-
-    // Jika kolom image_url belum dibuat tetapi user hanya mengedit nama/harga/deskripsi
-    if (error && (error.code === "42703" || error.code === "PGRST204")) {
-      if (validated.imageFile || photoMode === "url") {
-        return {
-          status: "error",
-          message:
-            "Kolom image_url belum ada di tabel products. Jalankan perintah ALTER TABLE di SQL Editor Supabase terlebih dahulu.",
-          submissionId: prevState.submissionId,
-          values: currentValues,
-        };
-      }
-      delete payload.image_url;
-      const retry = await supabase
-        .from("products")
-        .update(payload)
-        .eq("id", id);
-      error = retry.error;
-    }
-
-    if (error) {
-      return {
-        status: "error",
-        message: "Gagal memperbarui data produk di database.",
-        submissionId: prevState.submissionId,
-        values: currentValues,
-      };
-    }
+    await sql`
+      UPDATE public.products
+      SET
+        name = ${validated.name},
+        price = ${validated.price},
+        description = ${finalDesc},
+        image_url = ${nextImageUrl}
+      WHERE id = ${id}::uuid
+    `;
 
     revalidatePath("/");
 
@@ -447,7 +347,7 @@ export async function updateProductAction(
       submissionId: prevState.submissionId + 1,
     };
   } catch (err) {
-    if (err instanceof SupabaseConfigError) {
+    if (err instanceof DatabaseConfigError) {
       return {
         status: "error",
         message: err.message,
@@ -456,18 +356,9 @@ export async function updateProductAction(
       };
     }
 
-    if (err instanceof Error && err.message === "UPLOAD_FAILED") {
-      return {
-        status: "error",
-        message: "Gagal mengunggah foto baru ke Supabase Storage.",
-        submissionId: prevState.submissionId,
-        values: currentValues,
-      };
-    }
-
     return {
       status: "error",
-      message: "Terjadi kendala koneksi ke server database.",
+      message: "Gagal memperbarui data produk di database Neon Postgres.",
       submissionId: prevState.submissionId,
       values: currentValues,
     };
@@ -493,17 +384,13 @@ export async function deleteProductAction(
   }
 
   try {
-    const supabase = getSupabaseServerClient();
+    await ensureProductsTable();
+    const sql = getSql();
 
-    const { error } = await supabase.from("products").delete().eq("id", id);
-
-    if (error) {
-      return {
-        status: "error",
-        message: "Gagal menghapus produk dari database.",
-        submissionId: prevState.submissionId,
-      };
-    }
+    await sql`
+      DELETE FROM public.products
+      WHERE id = ${id}::uuid
+    `;
 
     revalidatePath("/");
 
@@ -513,7 +400,7 @@ export async function deleteProductAction(
       submissionId: prevState.submissionId + 1,
     };
   } catch (err) {
-    if (err instanceof SupabaseConfigError) {
+    if (err instanceof DatabaseConfigError) {
       return {
         status: "error",
         message: err.message,
@@ -523,7 +410,7 @@ export async function deleteProductAction(
 
     return {
       status: "error",
-      message: "Terjadi kendala koneksi ke server database.",
+      message: "Gagal menghapus produk dari database Neon Postgres.",
       submissionId: prevState.submissionId,
     };
   }

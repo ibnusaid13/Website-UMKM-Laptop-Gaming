@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect } from "react";
-import type { Product } from "@/lib/supabase";
+import type { Product } from "@/lib/types";
 import { formatRupiah } from "@/lib/format";
 import { resolveProductImage } from "@/lib/laptop-images";
 import {

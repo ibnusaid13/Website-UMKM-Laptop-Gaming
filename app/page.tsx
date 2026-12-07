@@ -1,8 +1,9 @@
 import {
-  getSupabaseServerClient,
-  SupabaseConfigError,
-  type Product,
-} from "@/lib/supabase";
+  getSql,
+  ensureProductsTable,
+  DatabaseConfigError,
+} from "@/lib/db";
+import type { Product } from "@/lib/types";
 import { Navbar } from "@/components/Navbar";
 import { HeroShowcase } from "@/components/HeroShowcase";
 import {
@@ -24,45 +25,33 @@ async function getProducts(): Promise<{
   errorMessage: string | null;
 }> {
   try {
-    const supabase = getSupabaseServerClient();
+    await ensureProductsTable();
+    const sql = getSql();
 
-    let { data, error } = await supabase
-      .from("products")
-      .select("id, name, price, description, image_url, created_at")
-      .order("created_at", { ascending: false });
+    const rows = await sql`
+      SELECT id, name, price, description, image_url, created_at
+      FROM public.products
+      ORDER BY created_at DESC
+    `;
 
-    // Kompatibilitas mundur jika kolom image_url belum ditambahkan ke tabel lama
-    if (error && (error.code === "42703" || error.code === "PGRST204")) {
-      const fallback = await supabase
-        .from("products")
-        .select("id, name, price, description, created_at")
-        .order("created_at", { ascending: false });
-      data = fallback.data as typeof data;
-      error = fallback.error;
-    }
-
-    if (error) {
-      if (error.code === "42501") {
-        return {
-          products: [],
-          errorMessage:
-            "Role service_role belum diberi hak akses tabel products. Jalankan perintah GRANT pada supabase/schema.sql di SQL Editor Supabase.",
-        };
-      }
-
-      return {
-        products: [],
-        errorMessage:
-          "Gagal memuat data katalog dari Supabase. Pastikan script supabase/schema.sql sudah dijalankan di SQL Editor.",
-      };
-    }
+    const products: Product[] = rows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      price: Number(row.price),
+      description: row.description ? String(row.description) : null,
+      image_url: row.image_url ? String(row.image_url) : null,
+      created_at:
+        row.created_at instanceof Date
+          ? row.created_at.toISOString()
+          : String(row.created_at),
+    }));
 
     return {
-      products: (data as Product[]) ?? [],
+      products,
       errorMessage: null,
     };
   } catch (err) {
-    if (err instanceof SupabaseConfigError) {
+    if (err instanceof DatabaseConfigError) {
       return {
         products: [],
         errorMessage: err.message,
@@ -71,7 +60,8 @@ async function getProducts(): Promise<{
 
     return {
       products: [],
-      errorMessage: "Tidak dapat terhubung ke layanan database saat ini.",
+      errorMessage:
+        "Tidak dapat terhubung ke database Neon Postgres saat ini. Pastikan koneksi DATABASE_URL di Vercel sudah aktif.",
     };
   }
 }

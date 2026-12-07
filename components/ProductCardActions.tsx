@@ -2,7 +2,7 @@
 
 import { useActionState, useEffect, useState } from "react";
 import Image from "next/image";
-import type { Product } from "@/lib/supabase";
+import type { Product } from "@/lib/types";
 import {
   updateProductAction,
   deleteProductAction,
